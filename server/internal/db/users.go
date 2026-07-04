@@ -3,6 +3,7 @@ package db
 import (
 	"database/sql"
 	"errors"
+	"log"
 
 	"golang.org/x/crypto/bcrypt"
 )
@@ -55,4 +56,15 @@ func IsOwner(db *sql.DB, userID int64) (bool, error) {
 	var isOwner bool
 	err := db.QueryRow(`SELECT is_owner FROM users WHERE id = ?`, userID).Scan(&isOwner)
 	return isOwner, err
+}
+
+func BootstrapOwner(database *sql.DB) {
+	_, err := GetUserByUsername(database, "owner")
+	if err == ErrInvalidCredentials {
+		if _, err := CreateUser(database, "owner", "changeme123", true); err != nil {
+			log.Printf("failed to bootstrap owner: %v", err)
+			return
+		}
+		log.Println("Bootstrapped owner account -> username: owner / password: changeme123 (CHANGE THIS)")
+	}
 }

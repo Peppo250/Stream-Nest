@@ -1,4 +1,8 @@
-const BASE_URL = "http://localhost:8080";
+let BASE_URL = "http://localhost:8080";
+
+export function setBaseUrl(url) {
+  BASE_URL = url;
+}
 
 let token = localStorage.getItem("streamnest_token") || null;
 
@@ -51,6 +55,12 @@ export async function login(username, password) {
 
 export async function fetchLibrary() {
   const res = await request("/library");
+  return res.json();
+}
+
+export async function discoverServers() {
+  const res = await fetch(`${BASE_URL}/discover`);
+  if (!res.ok) throw new Error("Discovery request failed");
   return res.json();
 }
 

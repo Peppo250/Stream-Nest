@@ -1,6 +1,75 @@
 import { useState, useEffect } from 'react'
-import { login as apiLogin, fetchLibrary, streamUrl, logout as apiLogout, getToken } from './api'
+import { login as apiLogin, fetchLibrary, streamUrl, logout as apiLogout, getToken, discoverServers, setBaseUrl } from './api'
 import './App.css'
+
+function ServerList({ onSelect }) {
+  const [servers, setServers] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    let cancelled = false;
+    async function poll() {
+      try {
+        const found = await discoverServers();
+        if (!cancelled) {
+          setServers(found);
+          setLoading(false);
+        }
+      } catch (e) {
+        if (!cancelled) {
+          setError("Failed to fetch peers");
+        }
+      }
+    }
+    poll();
+    const interval = setInterval(poll, 5000); // poll every 5s
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, []);
+
+  return (
+    <div className="login-container">
+      <div className="login-card" style={{ maxWidth: '500px' }}>
+        <div className="login-header">
+          <h1>StreamNest</h1>
+          <p>Select a media server to connect</p>
+        </div>
+        {error && <div className="error-message">{error}</div>}
+        
+        <div className="servers-list-container">
+          <div className="server-item local" onClick={() => onSelect({ name: "This PC", addr: "localhost", port: 8080 })}>
+            <span className="server-icon">🖥️</span>
+            <div className="server-details">
+              <span className="server-name">This PC</span>
+              <span className="server-addr">localhost:8080 (Local)</span>
+            </div>
+          </div>
+          
+          {servers.map((s) => (
+            <div key={s.name} className="server-item peer" onClick={() => onSelect(s)}>
+              <span className="server-icon">🌐</span>
+              <div className="server-details">
+                <span className="server-name">{s.name}</span>
+                <span className="server-addr">{s.addr}:{s.port} (LAN)</span>
+              </div>
+            </div>
+          ))}
+        </div>
+
+        {loading && <div className="loading-servers">Searching your local network...</div>}
+        
+        {!loading && servers.length === 0 && (
+          <p className="hint-text" style={{ fontSize: '12px', color: 'var(--text-muted)', textAlign: 'center', marginTop: '15px' }}>
+            No other servers found. Make sure they are running and connected to the same Wi-Fi.
+          </p>
+        )}
+      </div>
+    </div>
+  );
+}
 
 function FolderTree({ node, onSelectVideo, currentVideoPath }) {
   const [isOpen, setIsOpen] = useState(true);
@@ -49,6 +118,7 @@ function FolderTree({ node, onSelectVideo, currentVideoPath }) {
 }
 
 function App() {
+  const [selectedServer, setSelectedServer] = useState(null);
   const [token, setToken] = useState(getToken());
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
@@ -58,10 +128,10 @@ function App() {
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
-    if (token) {
+    if (token && selectedServer) {
       loadLibrary();
     }
-  }, [token]);
+  }, [token, selectedServer]);
 
   const loadLibrary = async () => {
     setLoading(true);
@@ -95,6 +165,12 @@ function App() {
     setToken(null);
     setLibrary(null);
     setNowPlaying(null);
+    setSelectedServer(null); // return to server selection
+  };
+
+  const handleSelectServer = (server) => {
+    setBaseUrl(`http://${server.addr}:${server.port}`);
+    setSelectedServer(server);
   };
 
   const getSubtitleUrl = (videoPath, subFile) => {
@@ -107,6 +183,10 @@ function App() {
     parts.push(subFile);
     return streamUrl(parts.join("/"));
   };
+
+  if (!selectedServer) {
+    return <ServerList onSelect={handleSelectServer} />;
+  }
 
   if (!token) {
     return (

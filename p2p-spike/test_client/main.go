@@ -38,13 +38,7 @@ func main() {
 		log.Fatalf("identity error: %v", err)
 	}
 
-	var relays []peer.AddrInfo
-	for _, addr := range dht.DefaultBootstrapPeers {
-		pi, err := peer.AddrInfoFromP2pAddr(addr)
-		if err == nil {
-			relays = append(relays, *pi)
-		}
-	}
+	relays := dht.GetDefaultBootstrapPeerAddrInfos()
 
 	h, err := libp2p.New(
 		libp2p.Identity(priv),
@@ -70,12 +64,8 @@ func main() {
 		log.Fatalf("DHT bootstrap failed: %v", err)
 	}
 
-	for _, addr := range dht.DefaultBootstrapPeers {
-		pi, err := peer.AddrInfoFromP2pAddr(addr)
-		if err != nil {
-			continue
-		}
-		if err := h.Connect(ctx, *pi); err != nil {
+	for _, pi := range dht.GetDefaultBootstrapPeerAddrInfos() {
+		if err := h.Connect(ctx, pi); err != nil {
 			continue
 		}
 	}

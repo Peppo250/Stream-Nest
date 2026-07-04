@@ -5,11 +5,15 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"strings"
+	"time"
 
 	"github.com/libp2p/go-libp2p"
 	dht "github.com/libp2p/go-libp2p-kad-dht"
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/peer"
+	multiaddr "github.com/multiformats/go-multiaddr"
+	madns "github.com/multiformats/go-multiaddr-dns"
 )
 
 type Provider struct {
@@ -25,12 +29,31 @@ func NewProvider(keyPath string) (*Provider, error) {
 	}
 
 	var relays []peer.AddrInfo
-	for _, addr := range dht.DefaultBootstrapPeers {
-		pi, err := peer.AddrInfoFromP2pAddr(addr)
-		if err == nil {
-			relays = append(relays, *pi)
+	for _, info := range dht.GetDefaultBootstrapPeerAddrInfos() {
+		var resolvedAddrs []multiaddr.Multiaddr
+		for _, addr := range info.Addrs {
+			if strings.Contains(addr.String(), "/dnsaddr/") {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				addrs, err := madns.DefaultResolver.Resolve(ctx, addr)
+				cancel()
+				if err == nil {
+					resolvedAddrs = append(resolvedAddrs, addrs...)
+				} else {
+					log.Printf("p2p: dnsaddr resolve failed for %s: %v", addr, err)
+				}
+			} else {
+				resolvedAddrs = append(resolvedAddrs, addr)
+			}
+		}
+		if len(resolvedAddrs) > 0 {
+			relays = append(relays, peer.AddrInfo{
+				ID:    info.ID,
+				Addrs: resolvedAddrs,
+			})
 		}
 	}
+
+	log.Printf("p2p: resolved %d bootstrap relay candidate nodes", len(relays))
 
 	h, err := libp2p.New(
 		libp2p.Identity(priv),
@@ -42,6 +65,7 @@ func NewProvider(keyPath string) (*Provider, error) {
 		libp2p.EnableHolePunching(), // Enable NAT hole punching
 		libp2p.NATPortMap(),         // Enable UPnP/NAT-PMP port mapping
 		libp2p.EnableAutoRelayWithStaticRelays(relays),
+		libp2p.ForceReachabilityPrivate(),
 	)
 	if err != nil {
 		return nil, err
@@ -62,17 +86,23 @@ func (p *Provider) Listen() (net.Listener, error) {
 	}
 	p.dht = kadDHT
 
-	for _, addr := range dht.DefaultBootstrapPeers {
-		pi, err := peer.AddrInfoFromP2pAddr(addr)
-		if err != nil {
-			continue
-		}
-		if err := p.host.Connect(ctx, *pi); err != nil {
+	for _, pi := range dht.GetDefaultBootstrapPeerAddrInfos() {
+		if err := p.host.Connect(ctx, pi); err != nil {
 			log.Printf("p2p: bootstrap connect failed (%s): %v", pi.ID, err)
 		}
 	}
 
 	log.Printf("p2p: your Peer ID is %s (share this to let others reach this server)", p.host.ID())
+
+	go func() {
+		for {
+			time.Sleep(15 * time.Second)
+			log.Printf("p2p: current active listening addresses:")
+			for _, addr := range p.host.Addrs() {
+				log.Printf("  %s/p2p/%s", addr.String(), p.host.ID().String())
+			}
+		}
+	}()
 
 	p.ln = NewStreamListener(p.host)
 	return p.ln, nil

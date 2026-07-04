@@ -55,52 +55,28 @@ func (r *Registry) remove(name string) {
 	delete(r.peers, name)
 }
 
-// Advertise announces this server on the LAN so other StreamNest instances
-// can discover it. displayName should be something like "Porche's PC".
-func Advertise(displayName string, port int) (io_Closer, error) {
-	ifaces, err := getLANInterfaces()
-	if err != nil {
-		log.Printf("mDNS: failed to detect LAN interfaces (falling back to all): %v", err)
-		ifaces = nil
-	} else if len(ifaces) > 0 {
-		var names []string
-		for _, iface := range ifaces {
-			names = append(names, iface.Name)
-		}
-		log.Printf("mDNS: restricting advertising to LAN interfaces: %v", names)
-	}
-
-	server, err := zeroconf.Register(
-		displayName,
-		serviceType,
-		domain,
-		port,
-		[]string{"version=1"}, // TXT records, room to grow later
-		ifaces,
-	)
-	if err != nil {
-		return nil, err
-	}
-	log.Printf("mDNS: advertising %q on port %d", displayName, port)
-	return server, nil
-}
-
-func getLANInterfaces() ([]net.Interface, error) {
-	ifaces, err := net.Interfaces()
+// lanInterfaces returns network interfaces likely to be real LAN adapters —
+// excluding loopback, down interfaces, and common virtual adapter name
+// patterns (VPNs, Hyper-V, WSL, etc).
+func lanInterfaces() ([]net.Interface, error) {
+	all, err := net.Interfaces()
 	if err != nil {
 		return nil, err
 	}
 
-	var filtered []net.Interface
-	for _, iface := range ifaces {
-		// Filter out loopback and disabled/down interfaces
-		if iface.Flags&net.FlagLoopback != 0 || iface.Flags&net.FlagUp == 0 {
+	var out []net.Interface
+	for _, iface := range all {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
 			continue
 		}
-
+		if iface.Flags&net.FlagMulticast == 0 {
+			continue // mDNS requires multicast support
+		}
 		name := strings.ToLower(iface.Name)
-		// Skip known virtual adapters (VPNs, VMs, Docker, WSL, etc.)
-		if strings.Contains(name, "virtual") ||
+		if strings.Contains(name, "vethernet") ||
+			strings.Contains(name, "virtual") ||
+			strings.Contains(name, "vpn") ||
+			strings.Contains(name, "loopback") ||
 			strings.Contains(name, "hamachi") ||
 			strings.Contains(name, "radmin") ||
 			strings.Contains(name, "vbox") ||
@@ -112,41 +88,38 @@ func getLANInterfaces() ([]net.Interface, error) {
 			strings.Contains(name, "tunnel") {
 			continue
 		}
+		out = append(out, iface)
+	}
+	return out, nil
+}
 
-		addrs, err := iface.Addrs()
-		if err != nil {
-			continue
-		}
-
-		hasLANIP := false
-		for _, addr := range addrs {
-			ipNet, ok := addr.(*net.IPNet)
-			if !ok {
-				continue
-			}
-			ip := ipNet.IP.To4()
-			if ip == nil {
-				continue
-			}
-
-			// Check if IP is in private home network ranges:
-			// - 192.168.0.0/16
-			// - 10.0.0.0/8
-			// - 172.16.0.0/12
-			if (ip[0] == 192 && ip[1] == 168) ||
-				(ip[0] == 10) ||
-				(ip[0] == 172 && ip[1] >= 16 && ip[1] <= 31) {
-				hasLANIP = true
-				break
-			}
-		}
-
-		if hasLANIP {
-			filtered = append(filtered, iface)
-		}
+// Advertise announces this server on the LAN so other StreamNest instances
+// can discover it. displayName should be something like "Porche's PC".
+func Advertise(displayName string, port int) (io_Closer, error) {
+	ifaces, err := lanInterfaces()
+	if err != nil {
+		log.Printf("mDNS: failed to detect LAN interfaces (falling back to all): %v", err)
+		ifaces = nil
 	}
 
-	return filtered, nil
+	var names []string
+	for _, i := range ifaces {
+		names = append(names, i.Name)
+	}
+	log.Printf("mDNS: advertising %q on port %d via interfaces: %v", displayName, port, names)
+
+	server, err := zeroconf.Register(
+		displayName,
+		serviceType,
+		domain,
+		port,
+		[]string{"version=1"}, // TXT records, room to grow later
+		ifaces,                 // explicit interfaces
+	)
+	if err != nil {
+		return nil, err
+	}
+	return server, nil
 }
 
 // io_Closer avoids importing zeroconf's concrete type in callers.
@@ -157,7 +130,20 @@ type io_Closer interface {
 // Browse continuously scans the LAN for other StreamNest instances and
 // keeps the given Registry up to date. It runs until ctx is cancelled.
 func Browse(ctx context.Context, registry *Registry, selfName string) error {
-	resolver, err := zeroconf.NewResolver(nil)
+	ifaces, err := lanInterfaces()
+	var opts []zeroconf.ClientOption
+	if err != nil {
+		log.Printf("mDNS browse: failed to detect LAN interfaces (falling back to all): %v", err)
+	} else if len(ifaces) > 0 {
+		var names []string
+		for _, i := range ifaces {
+			names = append(names, i.Name)
+		}
+		log.Printf("mDNS: browsing via interfaces: %v", names)
+		opts = append(opts, zeroconf.SelectIfaces(ifaces))
+	}
+
+	resolver, err := zeroconf.NewResolver(opts...)
 	if err != nil {
 		return err
 	}

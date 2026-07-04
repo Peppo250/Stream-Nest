@@ -6,13 +6,16 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"time"
 
 	"github.com/porchezhian/streamnest/server/internal/api"
 	"github.com/porchezhian/streamnest/server/internal/auth"
 	sndb "github.com/porchezhian/streamnest/server/internal/db"
 	"github.com/porchezhian/streamnest/server/internal/discovery"
+	"github.com/porchezhian/streamnest/server/internal/monitor"
 	"github.com/porchezhian/streamnest/server/internal/network"
 	"github.com/porchezhian/streamnest/server/internal/stream"
+	"github.com/porchezhian/streamnest/server/internal/ws"
 )
 
 func main() {
@@ -31,6 +34,12 @@ func main() {
 		log.Fatalf("db open failed on %s: %v", dbPath, err)
 	}
 	defer database.Close()
+
+	jwtSecret, err := sndb.GetOrCreateJWTSecret(database)
+	if err != nil {
+		log.Fatalf("failed to get/create JWT secret: %v", err)
+	}
+	auth.SetSecret(jwtSecret)
 
 	sndb.BootstrapOwner(database)
 
@@ -70,6 +79,10 @@ func main() {
 	streamHandler := stream.New(sharedRoot)
 	handlers := api.New(database, sharedRoot, registry)
 
+	statsHub := ws.NewHub()
+	collector := monitor.NewCollector(&streamHandler.ActiveStreams)
+	go ws.RunStatsBroadcast(statsHub, collector, 2*time.Second)
+
 	mux := http.NewServeMux()
 
 	// POST /login -> JSON JWT token
@@ -81,9 +94,42 @@ func main() {
 	protected := http.NewServeMux()
 	protected.HandleFunc("/library", handlers.LibraryHandler())
 	protected.Handle("/stream/", handlers.StreamAccessWrapper(streamHandler))
+	protected.HandleFunc("/progress", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			handlers.SaveProgressHandler()(w, r)
+		} else {
+			handlers.GetAllProgressHandler()(w, r)
+		}
+	})
+	protected.HandleFunc("/activity", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			handlers.LogActivityHandler()(w, r)
+		} else {
+			handlers.GetActivityLogHandler()(w, r)
+		}
+	})
+	protected.HandleFunc("/ws/stats", func(w http.ResponseWriter, r *http.Request) {
+		userID, _ := auth.UserIDFromContext(r.Context())
+		isOwner, _ := sndb.IsOwner(database, userID)
+		if !isOwner {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		statsHub.HandleWS(w, r)
+	})
+	protected.HandleFunc("/devices", handlers.ListDevicesHandler())
+	protected.HandleFunc("/devices/approve", handlers.ApproveDeviceHandler())
+	protected.HandleFunc("/devices/revoke", handlers.RevokeDeviceHandler())
 
-	mux.Handle("/library", auth.Middleware(protected))
-	mux.Handle("/stream/", auth.Middleware(protected))
+	middleware := auth.Middleware(database)
+	mux.Handle("/library", middleware(protected))
+	mux.Handle("/stream/", middleware(protected))
+	mux.Handle("/progress", middleware(protected))
+	mux.Handle("/activity", middleware(protected))
+	mux.Handle("/ws/stats", middleware(protected))
+	mux.Handle("/devices", middleware(protected))
+	mux.Handle("/devices/approve", middleware(protected))
+	mux.Handle("/devices/revoke", middleware(protected))
 
 	addr := ":" + strconv.Itoa(port)
 	provider := network.NewLANProvider(addr)

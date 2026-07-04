@@ -5,13 +5,15 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 )
 
 // Handler serves video (and subtitle) files from a shared root directory
 // using http.ServeContent, which gives us Range-request support (seeking)
 // for free.
 type Handler struct {
-	Root string
+	Root          string
+	ActiveStreams int32 // read by monitor.Collector
 }
 
 func New(root string) *Handler {
@@ -62,6 +64,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
+
+	atomic.AddInt32(&h.ActiveStreams, 1)
+	defer atomic.AddInt32(&h.ActiveStreams, -1)
 
 	// http.ServeContent handles Range headers, If-Modified-Since, ETags, etc.
 	http.ServeContent(w, r, info.Name(), info.ModTime(), f)

@@ -15,10 +15,11 @@ function ServerList({ onSelect }) {
         if (!cancelled) {
           setServers(found);
           setLoading(false);
+          setError(""); // Clear error if discovery recovers
         }
       } catch (e) {
         if (!cancelled) {
-          setError("Failed to fetch peers");
+          setError("Local discovery agent is offline. You can still manually select 'This PC' if it is running.");
         }
       }
     }

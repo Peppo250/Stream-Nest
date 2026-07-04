@@ -38,17 +38,24 @@ async function request(path, options = {}) {
   };
   if (token) headers["Authorization"] = `Bearer ${token}`;
 
-  const res = await fetch(`${BASE_URL}${path}`, { ...options, headers });
+  try {
+    const res = await fetch(`${BASE_URL}${path}`, { ...options, headers });
 
-  if (res.status === 401) {
-    logout();
-    throw new Error("Session expired, please log in again");
+    if (res.status === 401) {
+      logout();
+      throw new Error("Session expired, please log in again");
+    }
+    if (!res.ok) {
+      const text = await res.text();
+      throw new Error(text || `Request failed: ${res.status}`);
+    }
+    return res;
+  } catch (err) {
+    if (err.name === "TypeError" || err.message === "Failed to fetch") {
+      throw new Error("Server is unreachable. Please check if the server is running.");
+    }
+    throw err;
   }
-  if (!res.ok) {
-    const text = await res.text();
-    throw new Error(text || `Request failed: ${res.status}`);
-  }
-  return res;
 }
 
 function getOrCreateDeviceId() {
@@ -68,23 +75,30 @@ function guessDeviceLabel() {
 }
 
 export async function login(username, password) {
-  const res = await fetch(`${BASE_URL}/login`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json"
-    },
-    body: JSON.stringify({
-      Username: username,
-      Password: password,
-      DeviceID: getOrCreateDeviceId(),
-      DeviceLabel: guessDeviceLabel(),
-    }),
-  });
-  if (!res.ok) throw new Error("Invalid username or password");
-  const data = await res.json();
-  setToken(data.token);
-  setIsOwner(data.isOwner);
-  return data;
+  try {
+    const res = await fetch(`${BASE_URL}/login`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        Username: username,
+        Password: password,
+        DeviceID: getOrCreateDeviceId(),
+        DeviceLabel: guessDeviceLabel(),
+      }),
+    });
+    if (!res.ok) throw new Error("Invalid username or password");
+    const data = await res.json();
+    setToken(data.token);
+    setIsOwner(data.isOwner);
+    return data;
+  } catch (err) {
+    if (err.name === "TypeError" || err.message === "Failed to fetch") {
+      throw new Error("Server is unreachable. Please check if the server is running.");
+    }
+    throw err;
+  }
 }
 
 export async function fetchLibrary() {
@@ -93,9 +107,16 @@ export async function fetchLibrary() {
 }
 
 export async function discoverServers() {
-  const res = await fetch(`${BASE_URL}/discover`);
-  if (!res.ok) throw new Error("Discovery request failed");
-  return res.json();
+  try {
+    const res = await fetch(`${BASE_URL}/discover`);
+    if (!res.ok) throw new Error("Discovery request failed");
+    return res.json();
+  } catch (err) {
+    if (err.name === "TypeError" || err.message === "Failed to fetch") {
+      throw new Error("Server is unreachable. Please check if the server is running.");
+    }
+    throw err;
+  }
 }
 
 export function streamUrl(path) {

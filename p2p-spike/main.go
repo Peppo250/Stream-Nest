@@ -1,0 +1,156 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"crypto/rand"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"time"
+
+	"github.com/libp2p/go-libp2p"
+	dht "github.com/libp2p/go-libp2p-kad-dht"
+	"github.com/libp2p/go-libp2p/core/crypto"
+	"github.com/libp2p/go-libp2p/core/host"
+	"github.com/libp2p/go-libp2p/core/network"
+	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/core/peerstore"
+)
+
+const protocolID = "/streamnest-spike/1.0.0"
+const keyFile = "spike_identity.key"
+
+func main() {
+	connectTo := flag.String("connect", "", "Peer ID to connect to (leave empty to just listen)")
+	flag.Parse()
+
+	ctx := context.Background()
+
+	priv, err := loadOrCreateIdentity()
+	if err != nil {
+		log.Fatalf("identity error: %v", err)
+	}
+
+	h, err := libp2p.New(
+		libp2p.Identity(priv),
+		libp2p.ListenAddrStrings(
+			"/ip4/0.0.0.0/tcp/0",
+			"/ip4/0.0.0.0/udp/0/quic-v1",
+		),
+	)
+	if err != nil {
+		log.Fatalf("failed to create host: %v", err)
+	}
+	defer h.Close()
+
+	fmt.Println("========================================")
+	fmt.Println("Your Peer ID (share this with your friend):")
+	fmt.Println(h.ID().String())
+	fmt.Println("========================================")
+
+	// Kademlia DHT gives us peer discovery/routing across the public
+	// internet using free, community-run bootstrap infrastructure —
+	// no account, no central server we have to run ourselves.
+	kadDHT, err := dht.New(ctx, h, dht.Mode(dht.ModeAuto))
+	if err != nil {
+		log.Fatalf("failed to create DHT: %v", err)
+	}
+	if err := kadDHT.Bootstrap(ctx); err != nil {
+		log.Fatalf("DHT bootstrap failed: %v", err)
+	}
+
+	for _, addr := range dht.DefaultBootstrapPeers {
+		pi, err := peer.AddrInfoFromP2pAddr(addr)
+		if err != nil {
+			continue
+		}
+		if err := h.Connect(ctx, *pi); err != nil {
+			log.Printf("bootstrap connect failed (%s): %v", pi.ID, err)
+			continue
+		}
+	}
+	fmt.Println("Connected to DHT bootstrap nodes. Waiting a moment to warm up routing table...")
+	time.Sleep(3 * time.Second) // Wait a brief moment for discovery table warming
+
+	// Handler for incoming spike connections.
+	h.SetStreamHandler(protocolID, func(s network.Stream) {
+		defer s.Close()
+		reader := bufio.NewReader(s)
+		msg, err := reader.ReadString('\n')
+		if err != nil {
+			log.Printf("read error: %v", err)
+			return
+		}
+		fmt.Printf("\n>>> Received from %s: %s\n", s.Conn().RemotePeer(), msg)
+		reply := fmt.Sprintf("hello back from %s\n", h.ID().String())
+		if _, err := s.Write([]byte(reply)); err != nil {
+			log.Printf("write error: %v", err)
+		}
+	})
+
+	if *connectTo == "" {
+		fmt.Println("Listening for incoming connections. Press Ctrl+C to exit.")
+		select {} // block forever
+	}
+
+	targetID, err := peer.Decode(*connectTo)
+	if err != nil {
+		log.Fatalf("invalid peer ID: %v", err)
+	}
+
+	fmt.Printf("Looking up peer %s via DHT...\n", targetID)
+	addrInfo, err := kadDHT.FindPeer(ctx, targetID)
+	if err != nil {
+		log.Fatalf("could not find peer (they may be offline, or DHT routing hasn't warmed up yet — try again in ~30s): %v", err)
+	}
+
+	fmt.Printf("Found peer! Addresses: %v\n", addrInfo.Addrs)
+	h.Peerstore().AddAddrs(addrInfo.ID, addrInfo.Addrs, peerstore.PermanentAddrTTL)
+
+	stream, err := h.NewStream(ctx, targetID, protocolID)
+	if err != nil {
+		log.Fatalf("failed to open stream to peer: %v", err)
+	}
+	defer stream.Close()
+
+	greeting := fmt.Sprintf("hello from %s\n", h.ID().String())
+	if _, err := stream.Write([]byte(greeting)) ; err != nil {
+		log.Fatalf("write failed: %v", err)
+	}
+
+	reply, err := bufio.NewReader(stream).ReadString('\n')
+	if err != nil && err != io.EOF {
+		log.Fatalf("failed to read reply: %v", err)
+	}
+	fmt.Printf(">>> Reply: %s\n", reply)
+	fmt.Println("SUCCESS: two-way P2P communication confirmed.")
+}
+
+// loadOrCreateIdentity persists a keypair to disk so the Peer ID stays the
+// same across restarts, mirroring how a real device identity would work —
+// no account, just a key that lives on the device.
+func loadOrCreateIdentity() (crypto.PrivKey, error) {
+	data, err := os.ReadFile(keyFile)
+	if err == nil {
+		return crypto.UnmarshalPrivateKey(data)
+	}
+
+	priv, _, err := crypto.GenerateKeyPair(crypto.Ed25519, -1)
+	if err != nil {
+		return nil, err
+	}
+	bytes, err := crypto.MarshalPrivateKey(priv)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(keyFile, bytes, 0600); err != nil {
+		return nil, err
+	}
+	return priv, nil
+}
+
+var _ = host.Host(nil) // keep import if unused
+var _ = rand.Reader

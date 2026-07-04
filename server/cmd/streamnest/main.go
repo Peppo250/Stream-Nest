@@ -14,6 +14,7 @@ import (
 	"github.com/porchezhian/streamnest/server/internal/discovery"
 	"github.com/porchezhian/streamnest/server/internal/monitor"
 	"github.com/porchezhian/streamnest/server/internal/network"
+	"github.com/porchezhian/streamnest/server/internal/p2p"
 	"github.com/porchezhian/streamnest/server/internal/stream"
 	"github.com/porchezhian/streamnest/server/internal/ws"
 )
@@ -132,13 +133,25 @@ func main() {
 	mux.Handle("/devices/revoke", middleware(protected))
 
 	addr := ":" + strconv.Itoa(port)
-	provider := network.NewLANProvider(addr)
-	ln, err := provider.Listen()
+	lanProvider := network.NewLANProvider(addr)
+	lanListener, err := lanProvider.Listen()
 	if err != nil {
-		log.Fatalf("failed to listen on %s: %v", addr, err)
+		log.Fatalf("LAN provider failed: %v", err)
 	}
-	defer provider.Close()
+	go func() {
+		log.Printf("StreamNest server sharing %q — listening on LAN %s (Provider: %s)", sharedRoot, addr, lanProvider.Name())
+		log.Fatal(http.Serve(lanListener, api.WithCORS(mux)))
+	}()
 
-	log.Printf("StreamNest server sharing %q — listening on %s (Provider: %s)", sharedRoot, addr, provider.Name())
-	log.Fatal(http.Serve(ln, api.WithCORS(mux)))
+	p2pProvider, err := p2p.NewProvider("p2p_identity.key")
+	if err != nil {
+		log.Fatalf("P2P provider setup failed: %v", err)
+	}
+	p2pListener, err := p2pProvider.Listen()
+	if err != nil {
+		log.Fatalf("P2P provider failed: %v", err)
+	}
+	defer p2pProvider.Close()
+
+	log.Fatal(http.Serve(p2pListener, mux))
 }

@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/libp2p/go-libp2p"
@@ -18,6 +19,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/peerstore"
+	multiaddr "github.com/multiformats/go-multiaddr"
 )
 
 const protocolID = "/streamnest-spike/1.0.0"
@@ -47,8 +49,12 @@ func main() {
 	defer h.Close()
 
 	fmt.Println("========================================")
-	fmt.Println("Your Peer ID (share this with your friend):")
+	fmt.Println("Your Peer ID:")
 	fmt.Println(h.ID().String())
+	fmt.Println("\nListening Addresses (copy any of these to connect directly on LAN):")
+	for _, addr := range h.Addrs() {
+		fmt.Printf("  %s/p2p/%s\n", addr.String(), h.ID().String())
+	}
 	fmt.Println("========================================")
 
 	// Kademlia DHT gives us peer discovery/routing across the public
@@ -96,19 +102,38 @@ func main() {
 		select {} // block forever
 	}
 
-	targetID, err := peer.Decode(*connectTo)
-	if err != nil {
-		log.Fatalf("invalid peer ID: %v", err)
+	var targetID peer.ID
+	var targetAddrInfo *peer.AddrInfo
+
+	if strings.HasPrefix(*connectTo, "/") {
+		maddr, err := multiaddr.NewMultiaddr(*connectTo)
+		if err != nil {
+			log.Fatalf("invalid multiaddr: %v", err)
+		}
+		targetAddrInfo, err = peer.AddrInfoFromP2pAddr(maddr)
+		if err != nil {
+			log.Fatalf("failed to parse AddrInfo from multiaddr: %v", err)
+		}
+		targetID = targetAddrInfo.ID
+	} else {
+		targetID, err = peer.Decode(*connectTo)
+		if err != nil {
+			log.Fatalf("invalid peer ID: %v", err)
+		}
 	}
 
-	fmt.Printf("Looking up peer %s via DHT...\n", targetID)
-	addrInfo, err := kadDHT.FindPeer(ctx, targetID)
-	if err != nil {
-		log.Fatalf("could not find peer (they may be offline, or DHT routing hasn't warmed up yet — try again in ~30s): %v", err)
+	if targetAddrInfo != nil {
+		fmt.Printf("Connecting directly to peer %s at %v...\n", targetID, targetAddrInfo.Addrs)
+		h.Peerstore().AddAddrs(targetAddrInfo.ID, targetAddrInfo.Addrs, peerstore.PermanentAddrTTL)
+	} else {
+		fmt.Printf("Looking up peer %s via DHT...\n", targetID)
+		addrInfo, err := kadDHT.FindPeer(ctx, targetID)
+		if err != nil {
+			log.Fatalf("could not find peer (they may be offline, or DHT routing hasn't warmed up yet — try again in ~30s): %v", err)
+		}
+		fmt.Printf("Found peer! Addresses: %v\n", addrInfo.Addrs)
+		h.Peerstore().AddAddrs(addrInfo.ID, addrInfo.Addrs, peerstore.PermanentAddrTTL)
 	}
-
-	fmt.Printf("Found peer! Addresses: %v\n", addrInfo.Addrs)
-	h.Peerstore().AddAddrs(addrInfo.ID, addrInfo.Addrs, peerstore.PermanentAddrTTL)
 
 	stream, err := h.NewStream(ctx, targetID, protocolID)
 	if err != nil {

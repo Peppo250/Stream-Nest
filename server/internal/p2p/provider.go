@@ -17,9 +17,10 @@ import (
 )
 
 type Provider struct {
-	host host.Host
-	dht  *dht.IpfsDHT
-	ln   *StreamListener
+	host   host.Host
+	dht    *dht.IpfsDHT
+	ln     *StreamListener
+	relays []peer.AddrInfo
 }
 
 func NewProvider(keyPath string) (*Provider, error) {
@@ -29,41 +30,63 @@ func NewProvider(keyPath string) (*Provider, error) {
 	}
 
 	var relays []peer.AddrInfo
+	seen := make(map[peer.ID]map[string]bool)
+
 	for _, info := range dht.GetDefaultBootstrapPeerAddrInfos() {
-		var resolvedAddrs []multiaddr.Multiaddr
 		for _, addr := range info.Addrs {
-			if strings.Contains(addr.String(), "/dnsaddr/") {
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				addrs, err := madns.DefaultResolver.Resolve(ctx, addr)
-				cancel()
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			addrs := resolveAddrRecursive(ctx, addr)
+			cancel()
+			for _, resolved := range addrs {
+				pi, err := peer.AddrInfoFromP2pAddr(resolved)
 				if err == nil {
-					resolvedAddrs = append(resolvedAddrs, addrs...)
-				} else {
-					log.Printf("p2p: dnsaddr resolve failed for %s: %v", addr, err)
+					if seen[pi.ID] == nil {
+						seen[pi.ID] = make(map[string]bool)
+					}
+					for _, a := range pi.Addrs {
+						aStr := a.String()
+						if !seen[pi.ID][aStr] {
+							seen[pi.ID][aStr] = true
+							foundIndex := -1
+							for idx, existing := range relays {
+								if existing.ID == pi.ID {
+									foundIndex = idx
+									break
+								}
+							}
+							if foundIndex >= 0 {
+								relays[foundIndex].Addrs = append(relays[foundIndex].Addrs, a)
+							} else {
+								relays = append(relays, peer.AddrInfo{
+									ID:    pi.ID,
+									Addrs: []multiaddr.Multiaddr{a},
+								})
+							}
+						}
+					}
 				}
-			} else {
-				resolvedAddrs = append(resolvedAddrs, addr)
 			}
-		}
-		if len(resolvedAddrs) > 0 {
-			relays = append(relays, peer.AddrInfo{
-				ID:    info.ID,
-				Addrs: resolvedAddrs,
-			})
 		}
 	}
 
 	log.Printf("p2p: resolved %d bootstrap relay candidate nodes", len(relays))
+	for _, r := range relays {
+		log.Printf("  resolved relay ID: %s", r.ID)
+		for _, addr := range r.Addrs {
+			log.Printf("    addr: %s", addr)
+		}
+	}
 
 	h, err := libp2p.New(
 		libp2p.Identity(priv),
 		libp2p.ListenAddrStrings(
 			"/ip4/0.0.0.0/tcp/0",
 			"/ip4/0.0.0.0/udp/0/quic-v1",
+			"/ip4/0.0.0.0/tcp/0/ws", // Listen on WebSockets too
 		),
-		libp2p.EnableRelay(),        // Enable Circuit Relay v2 client
-		libp2p.EnableHolePunching(), // Enable NAT hole punching
-		libp2p.NATPortMap(),         // Enable UPnP/NAT-PMP port mapping
+		libp2p.EnableRelay(),            // Enable Circuit Relay v2 client
+		libp2p.EnableHolePunching(),     // Enable NAT hole punching
+		libp2p.NATPortMap(),             // Enable UPnP/NAT-PMP port mapping
 		libp2p.EnableAutoRelayWithStaticRelays(relays),
 		libp2p.ForceReachabilityPrivate(),
 	)
@@ -71,7 +94,7 @@ func NewProvider(keyPath string) (*Provider, error) {
 		return nil, err
 	}
 
-	return &Provider{host: h}, nil
+	return &Provider{host: h, relays: relays}, nil
 }
 
 func (p *Provider) Listen() (net.Listener, error) {
@@ -86,7 +109,7 @@ func (p *Provider) Listen() (net.Listener, error) {
 	}
 	p.dht = kadDHT
 
-	for _, pi := range dht.GetDefaultBootstrapPeerAddrInfos() {
+	for _, pi := range p.relays {
 		if err := p.host.Connect(ctx, pi); err != nil {
 			log.Printf("p2p: bootstrap connect failed (%s): %v", pi.ID, err)
 		}
@@ -101,6 +124,7 @@ func (p *Provider) Listen() (net.Listener, error) {
 			for _, addr := range p.host.Addrs() {
 				log.Printf("  %s/p2p/%s", addr.String(), p.host.ID().String())
 			}
+			log.Printf("p2p: connected to %d peers", len(p.host.Network().Peers()))
 		}
 	}()
 
@@ -121,6 +145,24 @@ func (p *Provider) Close() error {
 // a future settings screen ("your device ID is...").
 func (p *Provider) PeerID() string {
 	return p.host.ID().String()
+}
+
+func resolveAddrRecursive(ctx context.Context, addr multiaddr.Multiaddr) []multiaddr.Multiaddr {
+	if !strings.Contains(addr.String(), "/dnsaddr/") {
+		return []multiaddr.Multiaddr{addr}
+	}
+
+	addrs, err := madns.DefaultResolver.Resolve(ctx, addr)
+	if err != nil {
+		log.Printf("p2p: dnsaddr resolve failed for %s: %v", addr, err)
+		return nil
+	}
+
+	var results []multiaddr.Multiaddr
+	for _, a := range addrs {
+		results = append(results, resolveAddrRecursive(ctx, a)...)
+	}
+	return results
 }
 
 var _ = fmt.Sprintf // placeholder if fmt ends up unused after edits

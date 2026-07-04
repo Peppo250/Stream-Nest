@@ -18,6 +18,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/peerstore"
 	multiaddr "github.com/multiformats/go-multiaddr"
+	madns "github.com/multiformats/go-multiaddr-dns"
 )
 
 const protocolID = "/streamnest/1.0.0"
@@ -38,13 +39,52 @@ func main() {
 		log.Fatalf("identity error: %v", err)
 	}
 
-	relays := dht.GetDefaultBootstrapPeerAddrInfos()
+	var relays []peer.AddrInfo
+	seen := make(map[peer.ID]map[string]bool)
+
+	for _, info := range dht.GetDefaultBootstrapPeerAddrInfos() {
+		for _, addr := range info.Addrs {
+			ctxResolve, cancel := context.WithTimeout(ctx, 10*time.Second)
+			addrs := resolveAddrRecursive(ctxResolve, addr)
+			cancel()
+			for _, resolved := range addrs {
+				pi, err := peer.AddrInfoFromP2pAddr(resolved)
+				if err == nil {
+					if seen[pi.ID] == nil {
+						seen[pi.ID] = make(map[string]bool)
+					}
+					for _, a := range pi.Addrs {
+						aStr := a.String()
+						if !seen[pi.ID][aStr] {
+							seen[pi.ID][aStr] = true
+							foundIndex := -1
+							for idx, existing := range relays {
+								if existing.ID == pi.ID {
+									foundIndex = idx
+									break
+								}
+							}
+							if foundIndex >= 0 {
+								relays[foundIndex].Addrs = append(relays[foundIndex].Addrs, a)
+							} else {
+								relays = append(relays, peer.AddrInfo{
+									ID:    pi.ID,
+									Addrs: []multiaddr.Multiaddr{a},
+								})
+							}
+						}
+					}
+				}
+			}
+		}
+	}
 
 	h, err := libp2p.New(
 		libp2p.Identity(priv),
 		libp2p.ListenAddrStrings(
 			"/ip4/0.0.0.0/tcp/0",
 			"/ip4/0.0.0.0/udp/0/quic-v1",
+			"/ip4/0.0.0.0/tcp/0/ws", // Listen on WebSockets too
 		),
 		libp2p.EnableRelay(),
 		libp2p.EnableHolePunching(),
@@ -64,11 +104,13 @@ func main() {
 		log.Fatalf("DHT bootstrap failed: %v", err)
 	}
 
-	for _, pi := range dht.GetDefaultBootstrapPeerAddrInfos() {
+	for _, pi := range relays {
 		if err := h.Connect(ctx, pi); err != nil {
 			continue
 		}
 	}
+
+	log.Printf("Bootstrapping complete. Connected to %d peers.", len(h.Network().Peers()))
 
 	var targetID peer.ID
 	var targetAddrInfo *peer.AddrInfo
@@ -154,6 +196,23 @@ func loadOrCreateClientIdentity() (crypto.PrivKey, error) {
 		return nil, err
 	}
 	return priv, nil
+}
+
+func resolveAddrRecursive(ctx context.Context, addr multiaddr.Multiaddr) []multiaddr.Multiaddr {
+	if !strings.Contains(addr.String(), "/dnsaddr/") {
+		return []multiaddr.Multiaddr{addr}
+	}
+
+	addrs, err := madns.DefaultResolver.Resolve(ctx, addr)
+	if err != nil {
+		return nil
+	}
+
+	var results []multiaddr.Multiaddr
+	for _, a := range addrs {
+		results = append(results, resolveAddrRecursive(ctx, a)...)
+	}
+	return results
 }
 
 var _ = bufio.Reader{}

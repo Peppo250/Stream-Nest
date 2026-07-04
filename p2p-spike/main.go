@@ -42,6 +42,9 @@ func main() {
 			"/ip4/0.0.0.0/tcp/0",
 			"/ip4/0.0.0.0/udp/0/quic-v1",
 		),
+		libp2p.EnableRelay(),        // Enable Circuit Relay v2 client
+		libp2p.EnableHolePunching(), // Enable NAT hole punching
+		libp2p.NATPortMap(),         // Enable UPnP/NAT-PMP port mapping
 	)
 	if err != nil {
 		log.Fatalf("failed to create host: %v", err)
@@ -127,9 +130,20 @@ func main() {
 		h.Peerstore().AddAddrs(targetAddrInfo.ID, targetAddrInfo.Addrs, peerstore.PermanentAddrTTL)
 	} else {
 		fmt.Printf("Looking up peer %s via DHT...\n", targetID)
-		addrInfo, err := kadDHT.FindPeer(ctx, targetID)
-		if err != nil {
-			log.Fatalf("could not find peer (they may be offline, or DHT routing hasn't warmed up yet — try again in ~30s): %v", err)
+		var addrInfo *peer.AddrInfo
+		var err error
+		for attempt := 1; attempt <= 6; attempt++ {
+			info, lookupErr := kadDHT.FindPeer(ctx, targetID)
+			if lookupErr == nil {
+				addrInfo = &info
+				break
+			}
+			err = lookupErr
+			fmt.Printf("  [Attempt %d/6] DHT lookup failed: %v. Retrying in 5s (warming up routing table)...\n", attempt, lookupErr)
+			time.Sleep(5 * time.Second)
+		}
+		if addrInfo == nil {
+			log.Fatalf("could not find peer via DHT (they may be offline or behind a strict firewall/NAT): %v", err)
 		}
 		fmt.Printf("Found peer! Addresses: %v\n", addrInfo.Addrs)
 		h.Peerstore().AddAddrs(addrInfo.ID, addrInfo.Addrs, peerstore.PermanentAddrTTL)

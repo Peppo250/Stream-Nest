@@ -36,6 +36,14 @@ func main() {
 		log.Fatalf("identity error: %v", err)
 	}
 
+	var relays []peer.AddrInfo
+	for _, addr := range dht.DefaultBootstrapPeers {
+		pi, err := peer.AddrInfoFromP2pAddr(addr)
+		if err == nil {
+			relays = append(relays, *pi)
+		}
+	}
+
 	h, err := libp2p.New(
 		libp2p.Identity(priv),
 		libp2p.ListenAddrStrings(
@@ -45,6 +53,7 @@ func main() {
 		libp2p.EnableRelay(),        // Enable Circuit Relay v2 client
 		libp2p.EnableHolePunching(), // Enable NAT hole punching
 		libp2p.NATPortMap(),         // Enable UPnP/NAT-PMP port mapping
+		libp2p.EnableAutoRelayWithStaticRelays(relays),
 	)
 	if err != nil {
 		log.Fatalf("failed to create host: %v", err)
